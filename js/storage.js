@@ -6,6 +6,15 @@
 
   var VALID_PRIORITIES = { high: true, medium: true, low: true };
   var VALID_COLORS = { pink: true, peach: true, lavender: true, butter: true };
+  var VALID_ATTACHMENT_KINDS = {
+    audio: true,
+    image: true,
+    pdf: true,
+    word: true,
+    excel: true,
+    web: true,
+    other: true
+  };
 
   function pad2(num) {
     return String(num).padStart(2, '0');
@@ -90,14 +99,44 @@
     };
   }
 
+  function normalizeAttachment(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    var kind = VALID_ATTACHMENT_KINDS[raw.kind] ? raw.kind : 'other';
+    return {
+      id: raw.id ? String(raw.id) : uid('att'),
+      kind: kind,
+      name: raw.name ? String(raw.name).trim().slice(0, 120) : '未命名附件',
+      mimeType: raw.mimeType ? String(raw.mimeType).slice(0, 120) : '',
+      size: Number(raw.size) || 0,
+      url: raw.url ? String(raw.url).trim() : '',
+      durationSec: Number(raw.durationSec) || 0,
+      createdAt: raw.createdAt ? String(raw.createdAt) : new Date().toISOString()
+    };
+  }
+
+  function hasMemoPayload(m) {
+    return Boolean(
+      (m && m.content && m.content.length > 0) ||
+      (m && m.title && m.title.length > 0) ||
+      (m && Array.isArray(m.attachments) && m.attachments.length > 0)
+    );
+  }
+
   function normalizeMemo(raw) {
     var nowIso = new Date().toISOString();
+    var rawAttachments = Array.isArray(raw && raw.attachments) ? raw.attachments : [];
+    var attachments = rawAttachments.map(normalizeAttachment).filter(Boolean);
     return {
       id: raw && raw.id ? String(raw.id) : uid('memo'),
       title: raw && raw.title ? String(raw.title).trim().slice(0, 60) : '',
       content: raw && raw.content ? String(raw.content).trim() : '',
       color: raw && VALID_COLORS[raw.color] ? raw.color : 'pink',
       pinned: Boolean(raw && raw.pinned),
+      isMeeting: Boolean(raw && raw.isMeeting),
+      meetingTime: raw && raw.meetingTime ? String(raw.meetingTime) : '',
+      attachments: attachments,
       source: raw && raw.source === 'gemini' ? 'gemini' : 'manual',
       createdAt: raw && raw.createdAt ? String(raw.createdAt) : nowIso,
       updatedAt: raw && raw.updatedAt ? String(raw.updatedAt) : nowIso
@@ -119,9 +158,7 @@
     var rawSettings = (raw && raw.settings) || {};
     var tasks = Array.isArray(raw && raw.tasks) ? raw.tasks.map(normalizeTask) : [];
     var memos = Array.isArray(raw && raw.memos)
-      ? raw.memos.map(normalizeMemo).filter(function (m) {
-          return m.content.length > 0;
-        })
+      ? raw.memos.map(normalizeMemo).filter(hasMemoPayload)
       : [];
 
     return {
@@ -390,9 +427,7 @@
     }
     var incomingTasks = Array.isArray(parsed.tasks) ? parsed.tasks.map(normalizeTask) : [];
     var incomingMemos = Array.isArray(parsed.memos)
-      ? parsed.memos.map(normalizeMemo).filter(function (m) {
-          return m.content.length > 0;
-        })
+      ? parsed.memos.map(normalizeMemo).filter(hasMemoPayload)
       : [];
 
     var existingTaskIds = {};

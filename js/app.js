@@ -2,6 +2,7 @@
   'use strict';
 
   var storage = global.PinkDesk.storage;
+  var vault = global.PinkDesk.vault;
   var reminders = global.PinkDesk.reminders;
   var gemini = global.PinkDesk.gemini;
 
@@ -11,8 +12,30 @@
   var memoSearchQuery = '';
   var completedCollapsed = false;
   var selectedMemoColor = 'pink';
+  var meetingMemoColor = 'pink';
   var editMemoColor = 'pink';
+  var memoMode = 'note';
+  var meetingDraftAttachments = [];
+  var objectUrlCache = {};
+  var mediaRecorder = null;
+  var recordingStream = null;
+  var recordingChunks = [];
+  var recordTimerInterval = null;
+  var recordSeconds = 0;
+  var recordIsPaused = false;
+  var speechRecognizer = null;
+  var speechActive = false;
   var lastJustAddedIds = {};
+
+  var ATTACHMENT_ICON = {
+    audio: '🎙️',
+    image: '🖼️',
+    pdf: '📄',
+    word: '📘',
+    excel: '📊',
+    web: '🌐',
+    other: '📎'
+  };
 
   var PRIORITY_META = {
     high: { label: '🍓 紧急重要', cls: 'badge-high' },
@@ -498,7 +521,18 @@
       var card = el('article', 'memo-card color-' + memo.color);
 
       var header = el('div', 'memo-card-header');
-      header.appendChild(el('h4', 'memo-card-title', memo.title || (memo.pinned ? '📌 置顶便签' : '🍓 小便签')));
+      var titleWrap = el('div', 'memo-title-wrap');
+      titleWrap.appendChild(
+        el(
+          'h4',
+          'memo-card-title',
+          memo.title || (memo.isMeeting ? '🎙️ 会议记录' : memo.pinned ? '📌 置顶便签' : '🍓 小便签')
+        )
+      );
+      if (memo.isMeeting) {
+        titleWrap.appendChild(el('span', 'meeting-badge', '🎙️ 会议'));
+      }
+      header.appendChild(titleWrap);
 
       var pinBtn = el('button', 'icon-action-btn' + (memo.pinned ? ' pinned' : ''), '📌');
       pinBtn.type = 'button';
@@ -512,7 +546,15 @@
       header.appendChild(pinBtn);
       card.appendChild(header);
 
-      card.appendChild(el('p', 'memo-card-content', memo.content));
+      if (memo.content) {
+        card.appendChild(el('p', 'memo-card-content', memo.content));
+      }
+
+      if (Array.isArray(memo.attachments) && memo.attachments.length > 0) {
+        var attBox = el('div', 'memo-attachments');
+        renderAttachmentList(attBox, memo.attachments, { removable: false });
+        card.appendChild(attBox);
+      }
 
       var footer = el('div', 'memo-card-footer');
       footer.appendChild(el('span', 'memo-date', formatShortDate(memo.updatedAt || memo.createdAt)));
@@ -522,12 +564,13 @@
       convertBtn.type = 'button';
       convertBtn.title = '把这条备忘转为待完成任务';
       convertBtn.addEventListener('click', function () {
-        var title = memo.title ? memo.title + '：' + memo.content : memo.content;
+        var baseText = memo.content || memo.title || '查看会议资料';
+        var title = memo.title && memo.content ? memo.title + '：' + memo.content : baseText;
         var newTask = storage.normalizeTask({
           id: storage.uid('task'),
           title: title.slice(0, 160),
           priority: 'medium',
-          tag: '备忘转化',
+          tag: memo.isMeeting ? '会议待办' : '备忘转化',
           source: memo.source || 'manual'
         });
         state.tasks.unshift(newTask);
@@ -549,6 +592,11 @@
       delBtn.type = 'button';
       delBtn.title = '删除便签';
       delBtn.addEventListener('click', function () {
+        var removedIds = (memo.attachments || [])
+          .filter(function (a) { return a.kind !== 'web'; })
+          .map(function (a) { return a.id; });
+        revokeCachedUrls(removedIds);
+        vault.deleteBlobs(removedIds);
         state.memos = state.memos.filter(function (m) {
           return m.id !== memo.id;
         });
@@ -564,6 +612,221 @@
       card.appendChild(footer);
       container.appendChild(card);
     });
+  }
+
+  function formatDurationTimer(sec) {
+    var total = Math.max(0, Math.floor(Number(sec) || 0));
+    var mins = Math.floor(total / 60);
+    var secs = total % 60;
+    return storage.pad2(mins) + ':' + storage.pad2(secs);
+  }
+
+  function revokeCachedUrls(ids) {
+    (ids || []).forEach(function (id) {
+      if (objectUrlCache[id]) {
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(objectUrlCache[id]);
+        }
+        delete objectUrlCache[id];
+      }
+    });
+  }
+
+  function getOrLoadBlobUrl(attId) {
+    if (objectUrlCache[attId]) {
+      return Promise.resolve(objectUrlCache[attId]);
+    }
+    return vault.getBlob(attId).then(function (blob) {
+      if (!blob || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+        return '';
+      }
+      var url = URL.createObjectURL(blob);
+      objectUrlCache[attId] = url;
+      return url;
+    });
+  }
+
+  function triggerBlobDownload(att) {
+    getOrLoadBlobUrl(att.id).then(function (url) {
+      if (!url) {
+        showToast('未找到本地文件数据（可能已被清理）', 'error');
+        return;
+      }
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = att.name || 'attachment';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    });
+  }
+
+  function openAttachmentPreview(att) {
+    getOrLoadBlobUrl(att.id).then(function (url) {
+      if (!url) {
+        showToast('未找到本地文件数据（可能已被清理）', 'error');
+        return;
+      }
+      $('preview-title').textContent = (ATTACHMENT_ICON[att.kind] || '📎') + ' ' + att.name;
+      var body = $('preview-body');
+      clearEl(body);
+
+      if (att.kind === 'image') {
+        var img = document.createElement('img');
+        img.src = url;
+        img.alt = att.name;
+        img.className = 'preview-img';
+        body.appendChild(img);
+      } else if (att.kind === 'pdf') {
+        var frame = document.createElement('iframe');
+        frame.src = url;
+        frame.title = att.name;
+        frame.className = 'preview-pdf';
+        body.appendChild(frame);
+      } else if (att.kind === 'audio') {
+        var audio = document.createElement('audio');
+        audio.src = url;
+        audio.controls = true;
+        audio.className = 'att-audio-player';
+        body.appendChild(audio);
+      } else {
+        body.appendChild(el('p', 'modal-desc', '该文件类型请点击下方「⬇️ 下载保存」用本机应用打开查看～'));
+      }
+
+      var dl = $('preview-download-btn');
+      dl.href = url;
+      dl.download = att.name || 'file';
+      openModal('modal-preview');
+    });
+  }
+
+  function renderAttachmentList(container, attachments, options) {
+    clearEl(container);
+    var opts = options || {};
+
+    attachments.forEach(function (att, index) {
+      var row = el('div', 'att-chip-row');
+      var main = el('div', 'att-chip-main');
+      var icon = ATTACHMENT_ICON[att.kind] || '📎';
+
+      if (att.kind === 'web' && att.url) {
+        main.appendChild(el('span', '', icon));
+        var link = document.createElement('a');
+        link.href = att.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.className = 'att-link-btn';
+        link.textContent = att.name || att.url;
+        main.appendChild(link);
+        row.appendChild(main);
+        row.appendChild(el('span', 'att-meta', '网页'));
+      } else if (att.kind === 'audio') {
+        var audioWrap = el('div', '', '');
+        audioWrap.style.width = '100%';
+        var topLine = el('div', 'att-chip-main');
+        topLine.appendChild(el('span', '', icon));
+        var audioTitle = el('button', 'att-link-btn', att.name);
+        audioTitle.type = 'button';
+        audioTitle.addEventListener('click', function () {
+          triggerBlobDownload(att);
+        });
+        topLine.appendChild(audioTitle);
+        topLine.appendChild(
+          el(
+            'span',
+            'att-meta',
+            (att.durationSec ? formatDurationTimer(att.durationSec) + ' · ' : '') +
+              vault.formatFileSize(att.size)
+          )
+        );
+        audioWrap.appendChild(topLine);
+
+        var player = document.createElement('audio');
+        player.controls = true;
+        player.className = 'att-audio-player';
+        getOrLoadBlobUrl(att.id).then(function (url) {
+          if (url) {
+            player.src = url;
+          }
+        });
+        audioWrap.appendChild(player);
+        row.appendChild(audioWrap);
+      } else if (att.kind === 'image') {
+        var thumb = document.createElement('img');
+        thumb.className = 'att-thumb';
+        thumb.alt = att.name;
+        getOrLoadBlobUrl(att.id).then(function (url) {
+          if (url) {
+            thumb.src = url;
+          }
+        });
+        main.appendChild(thumb);
+        var imgBtn = el('button', 'att-link-btn', att.name);
+        imgBtn.type = 'button';
+        imgBtn.addEventListener('click', function () {
+          openAttachmentPreview(att);
+        });
+        main.appendChild(imgBtn);
+        row.appendChild(main);
+        row.appendChild(el('span', 'att-meta', vault.formatFileSize(att.size)));
+      } else {
+        main.appendChild(el('span', '', icon));
+        var fileBtn = el('button', 'att-link-btn', att.name);
+        fileBtn.type = 'button';
+        fileBtn.addEventListener('click', function () {
+          if (att.kind === 'pdf') {
+            openAttachmentPreview(att);
+          } else {
+            triggerBlobDownload(att);
+          }
+        });
+        main.appendChild(fileBtn);
+        row.appendChild(main);
+        var kindLabel = att.kind === 'pdf' ? 'PDF' : att.kind === 'word' ? 'Word' : att.kind === 'excel' ? 'Excel' : '文件';
+        row.appendChild(el('span', 'att-meta', kindLabel + ' · ' + vault.formatFileSize(att.size)));
+      }
+
+      if (opts.removable && typeof opts.onRemove === 'function') {
+        var rmBtn = el('button', 'icon-action-btn', '✕');
+        rmBtn.type = 'button';
+        rmBtn.title = '移除附件';
+        rmBtn.addEventListener('click', function () {
+          opts.onRemove(att, index);
+        });
+        row.appendChild(rmBtn);
+      }
+
+      container.appendChild(row);
+    });
+  }
+
+  function renderMeetingDraftAttachments() {
+    var box = $('meeting-draft-attachments');
+    if (meetingDraftAttachments.length === 0) {
+      box.classList.add('hidden');
+      clearEl(box);
+      return;
+    }
+    box.classList.remove('hidden');
+    renderAttachmentList(box, meetingDraftAttachments, {
+      removable: true,
+      onRemove: function (att, idx) {
+        meetingDraftAttachments.splice(idx, 1);
+        if (att.kind !== 'web') {
+          revokeCachedUrls([att.id]);
+          vault.deleteBlobs([att.id]);
+        }
+        renderMeetingDraftAttachments();
+      }
+    });
+  }
+
+  function setMemoMode(mode) {
+    memoMode = mode === 'meeting' ? 'meeting' : 'note';
+    $('btn-memo-mode-note').classList.toggle('active', memoMode === 'note');
+    $('btn-memo-mode-meeting').classList.toggle('active', memoMode === 'meeting');
+    $('memo-form').classList.toggle('hidden', memoMode !== 'note');
+    $('meeting-mode-box').classList.toggle('hidden', memoMode !== 'meeting');
   }
 
   function renderAll() {
@@ -949,15 +1212,20 @@
     });
 
     // Gemini Mode Tabs
-    var modeTabs = document.querySelectorAll('.mode-tab');
-    for (var m = 0; m < modeTabs.length; m++) {
-      modeTabs[m].addEventListener('click', function (e) {
-        var mode = e.currentTarget.dataset.mode;
-        for (var k = 0; k < modeTabs.length; k++) {
-          modeTabs[k].classList.toggle('active', modeTabs[k].dataset.mode === mode);
-        }
-        $('panel-gemini-api').classList.toggle('hidden', mode !== 'api');
-        $('panel-gemini-import').classList.toggle('hidden', mode !== 'import');
+    function switchGeminiMode(mode) {
+      var targetMode = mode === 'import' ? 'import' : 'api';
+      var geminiTabs = document.querySelectorAll('.gemini-panel .mode-tab');
+      for (var k = 0; k < geminiTabs.length; k++) {
+        geminiTabs[k].classList.toggle('active', geminiTabs[k].dataset.mode === targetMode);
+      }
+      $('panel-gemini-api').classList.toggle('hidden', targetMode !== 'api');
+      $('panel-gemini-import').classList.toggle('hidden', targetMode !== 'import');
+    }
+
+    var geminiTabs = document.querySelectorAll('.gemini-panel .mode-tab');
+    for (var m = 0; m < geminiTabs.length; m++) {
+      geminiTabs[m].addEventListener('click', function (e) {
+        switchGeminiMode(e.currentTarget.dataset.mode);
       });
     }
 
@@ -971,7 +1239,7 @@
     }
 
     // Mode A: Call Gemini API
-    $('btn-gemini-generate').addEventListener('click', function () {
+    function triggerGeminiGenerate() {
       var btn = $('btn-gemini-generate');
       var input = $('gemini-prompt-input').value;
       var autoApply = $('gemini-auto-apply').checked;
@@ -998,7 +1266,9 @@
           btn.disabled = false;
           btn.textContent = '✨ 生成并同步';
         });
-    });
+    }
+
+    $('btn-gemini-generate').addEventListener('click', triggerGeminiGenerate);
 
     // Mode C: Copy Magic Prompt & Smart Import
     $('btn-copy-magic-prompt').addEventListener('click', function () {
@@ -1080,6 +1350,432 @@
     $('memo-search-input').addEventListener('input', function (e) {
       memoSearchQuery = e.target.value.trim();
       renderMemos();
+    });
+
+    // Meeting Mode Switch & Quick Tools
+    $('btn-memo-mode-note').addEventListener('click', function () {
+      setMemoMode('note');
+    });
+
+    $('btn-memo-mode-meeting').addEventListener('click', function () {
+      setMemoMode('meeting');
+      $('meeting-notes-input').focus();
+    });
+
+    function insertTextIntoMeetingNotes(snippet) {
+      var area = $('meeting-notes-input');
+      var start = typeof area.selectionStart === 'number' ? area.selectionStart : area.value.length;
+      var end = typeof area.selectionEnd === 'number' ? area.selectionEnd : area.value.length;
+      var prefix = start > 0 && area.value[start - 1] !== '\n' ? '\n' : '';
+      var inserted = prefix + snippet;
+      area.value = area.value.slice(0, start) + inserted + area.value.slice(end);
+      var cursor = start + inserted.length;
+      if (typeof area.setSelectionRange === 'function') {
+        area.setSelectionRange(cursor, cursor);
+      }
+      area.focus();
+    }
+
+    $('btn-insert-timestamp').addEventListener('click', function () {
+      var now = new Date();
+      insertTextIntoMeetingNotes('[' + storage.pad2(now.getHours()) + ':' + storage.pad2(now.getMinutes()) + '] ');
+    });
+
+    $('btn-insert-bullet').addEventListener('click', function () {
+      insertTextIntoMeetingNotes('• ');
+    });
+
+    $('meeting-color-dots').addEventListener('click', function (e) {
+      if (e.target.classList.contains('color-dot')) {
+        meetingMemoColor = e.target.dataset.color;
+        updateColorDots($('meeting-color-dots'), meetingMemoColor);
+      }
+    });
+
+    // Audio Recording
+    function resetRecordingUi() {
+      if (recordTimerInterval) {
+        clearInterval(recordTimerInterval);
+        recordTimerInterval = null;
+      }
+      recordSeconds = 0;
+      recordIsPaused = false;
+      $('record-timer').textContent = '00:00';
+      $('record-status-pill').classList.remove('is-recording', 'is-paused');
+      $('btn-record-toggle').classList.remove('btn-recording-active');
+      $('btn-record-toggle').textContent = '🎙️ 开始录音';
+      $('btn-record-pause').classList.add('hidden');
+      $('btn-record-pause').textContent = '⏸️ 暂停';
+    }
+
+    function pickSupportedAudioMimeType() {
+      if (typeof global.MediaRecorder === 'undefined' || typeof global.MediaRecorder.isTypeSupported !== 'function') {
+        return '';
+      }
+      var candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+      for (var i = 0; i < candidates.length; i++) {
+        if (global.MediaRecorder.isTypeSupported(candidates[i])) {
+          return candidates[i];
+        }
+      }
+      return '';
+    }
+
+    function stopRecordingSession() {
+      if (!mediaRecorder || mediaRecorder.state === 'inactive') {
+        return;
+      }
+      mediaRecorder.stop();
+    }
+
+    $('btn-record-toggle').addEventListener('click', function () {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        stopRecordingSession();
+        return;
+      }
+      if (
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+        typeof global.MediaRecorder === 'undefined'
+      ) {
+        showToast('当前浏览器环境不支持录音，建议用 Chrome/Safari 通过 https 或 localhost 打开并允许麦克风权限', 'error');
+        return;
+      }
+
+      navigator.mediaDevices
+        .getUserMedia({ audio: true })
+        .then(function (stream) {
+          recordingStream = stream;
+          recordingChunks = [];
+          recordSeconds = 0;
+          recordIsPaused = false;
+
+          var mimeType = pickSupportedAudioMimeType();
+          mediaRecorder = mimeType
+            ? new global.MediaRecorder(stream, { mimeType: mimeType })
+            : new global.MediaRecorder(stream);
+
+          mediaRecorder.ondataavailable = function (event) {
+            if (event.data && event.data.size > 0) {
+              recordingChunks.push(event.data);
+            }
+          };
+
+          mediaRecorder.onstop = function () {
+            var finalDuration = recordSeconds;
+            var actualType = (mediaRecorder && mediaRecorder.mimeType) || mimeType || 'audio/webm';
+            var blob = new Blob(recordingChunks, { type: actualType });
+            if (recordingStream) {
+              recordingStream.getTracks().forEach(function (track) {
+                track.stop();
+              });
+              recordingStream = null;
+            }
+            mediaRecorder = null;
+            resetRecordingUi();
+
+            if (blob.size === 0) {
+              showToast('未录到声音内容，请检查麦克风设置', 'error');
+              return;
+            }
+
+            var ext = actualType.indexOf('mp4') !== -1 ? 'm4a' : actualType.indexOf('ogg') !== -1 ? 'ogg' : 'webm';
+            var now = new Date();
+            var attId = storage.uid('att');
+            var label =
+              '会议录音 ' +
+              storage.pad2(now.getHours()) +
+              ':' +
+              storage.pad2(now.getMinutes()) +
+              '.' +
+              ext;
+
+            vault.saveBlob(attId, blob).then(function (res) {
+              meetingDraftAttachments.push({
+                id: attId,
+                kind: 'audio',
+                name: label,
+                mimeType: actualType,
+                size: blob.size,
+                durationSec: finalDuration,
+                createdAt: now.toISOString()
+              });
+              renderMeetingDraftAttachments();
+              if (!res.persistent) {
+                showToast('录音已加入草稿（注意：隐私模式下刷新后不会保留文件）');
+              } else {
+                showToast('会议录音已添加到下方附件 🎙️', 'success');
+              }
+            });
+          };
+
+          mediaRecorder.start(1000);
+          $('btn-record-toggle').classList.add('btn-recording-active');
+          $('btn-record-toggle').textContent = '⏹️ 结束录音';
+          $('btn-record-pause').classList.remove('hidden');
+          $('record-status-pill').classList.add('is-recording');
+          $('record-timer').textContent = '00:00';
+
+          recordTimerInterval = setInterval(function () {
+            if (!recordIsPaused) {
+              recordSeconds += 1;
+              $('record-timer').textContent = formatDurationTimer(recordSeconds);
+            }
+          }, 1000);
+        })
+        .catch(function () {
+          showToast('无法使用麦克风，请检查浏览器权限是否已允许录音', 'error');
+        });
+    });
+
+    $('btn-record-pause').addEventListener('click', function () {
+      if (!mediaRecorder || mediaRecorder.state === 'inactive') {
+        return;
+      }
+      if (mediaRecorder.state === 'recording') {
+        mediaRecorder.pause();
+        recordIsPaused = true;
+        $('btn-record-pause').textContent = '▶️ 继续';
+        $('record-status-pill').classList.remove('is-recording');
+        $('record-status-pill').classList.add('is-paused');
+      } else if (mediaRecorder.state === 'paused') {
+        mediaRecorder.resume();
+        recordIsPaused = false;
+        $('btn-record-pause').textContent = '⏸️ 暂停';
+        $('record-status-pill').classList.remove('is-paused');
+        $('record-status-pill').classList.add('is-recording');
+      }
+    });
+
+    // Optional Live Speech-to-Text
+    $('btn-speech-toggle').addEventListener('click', function () {
+      var SpeechCtor = global.SpeechRecognition || global.webkitSpeechRecognition;
+      if (!SpeechCtor) {
+        showToast('当前浏览器不支持实时语音转文字（Chrome/Edge 支持较好），上方「🎙️ 开始录音」可正常录制音频！');
+        return;
+      }
+      if (speechActive && speechRecognizer) {
+        speechActive = false;
+        speechRecognizer.stop();
+        $('btn-speech-toggle').textContent = '🗣️ 边说边转文字';
+        $('btn-speech-toggle').classList.remove('btn-recording-active');
+        return;
+      }
+      speechRecognizer = new SpeechCtor();
+      speechRecognizer.lang = 'zh-CN';
+      speechRecognizer.continuous = true;
+      speechRecognizer.interimResults = false;
+
+      speechRecognizer.onresult = function (event) {
+        var transcript = '';
+        for (var i = event.resultIndex; i < event.results.length; i++) {
+          if (event.results[i].isFinal) {
+            transcript += event.results[i][0].transcript;
+          }
+        }
+        if (transcript.trim()) {
+          insertTextIntoMeetingNotes('• ' + transcript.trim());
+        }
+      };
+
+      speechRecognizer.onerror = function () {
+        speechActive = false;
+        $('btn-speech-toggle').textContent = '🗣️ 边说边转文字';
+        $('btn-speech-toggle').classList.remove('btn-recording-active');
+      };
+
+      speechRecognizer.onend = function () {
+        if (speechActive) {
+          try {
+            speechRecognizer.start();
+          } catch (err) {
+            speechActive = false;
+            $('btn-speech-toggle').textContent = '🗣️ 边说边转文字';
+            $('btn-speech-toggle').classList.remove('btn-recording-active');
+          }
+        }
+      };
+
+      try {
+        speechActive = true;
+        speechRecognizer.start();
+        $('btn-speech-toggle').textContent = '🛑 停止转写';
+        $('btn-speech-toggle').classList.add('btn-recording-active');
+        showToast('已开启实时语音转文字，说话即可自动记入会议要点 🗣️', 'success');
+      } catch (err) {
+        speechActive = false;
+        showToast('未能启动语音识别，请确认麦克风权限', 'error');
+      }
+    });
+
+    // File Upload & Drag-and-Drop (PDF / Word / Excel / Image / HTML / Shortcut)
+    function handleMeetingFiles(fileList) {
+      var files = Array.prototype.slice.call(fileList || []);
+      if (!files.length) {
+        return;
+      }
+      var tasks = files.map(function (file) {
+        return vault.parseWebShortcut(file).then(function (extractedUrl) {
+          if (extractedUrl) {
+            meetingDraftAttachments.push({
+              id: storage.uid('att'),
+              kind: 'web',
+              name: file.name.replace(/\.(webloc|url)$/i, ''),
+              url: extractedUrl,
+              size: 0,
+              createdAt: new Date().toISOString()
+            });
+            return;
+          }
+          var attId = storage.uid('att');
+          var kind = vault.classifyFile(file);
+          return vault.saveBlob(attId, file).then(function () {
+            meetingDraftAttachments.push({
+              id: attId,
+              kind: kind,
+              name: file.name,
+              mimeType: file.type || '',
+              size: file.size || 0,
+              createdAt: new Date().toISOString()
+            });
+          });
+        });
+      });
+
+      Promise.all(tasks).then(function () {
+        renderMeetingDraftAttachments();
+        showToast('已添加 ' + files.length + ' 份资料到当前会议记录 📎', 'success');
+      });
+    }
+
+    $('meeting-file-input').addEventListener('change', function (e) {
+      handleMeetingFiles(e.target.files);
+      e.target.value = '';
+    });
+
+    var dropzone = $('meeting-dropzone');
+    dropzone.addEventListener('dragover', function (e) {
+      e.preventDefault();
+      dropzone.classList.add('drag-over');
+    });
+    dropzone.addEventListener('dragleave', function () {
+      dropzone.classList.remove('drag-over');
+    });
+    dropzone.addEventListener('drop', function (e) {
+      e.preventDefault();
+      dropzone.classList.remove('drag-over');
+      if (e.dataTransfer && e.dataTransfer.files) {
+        handleMeetingFiles(e.dataTransfer.files);
+      }
+    });
+
+    function addMeetingWebsiteLink() {
+      var rawUrl = $('meeting-link-url').value;
+      var validUrl = vault.normalizeWebsiteUrl(rawUrl);
+      if (!validUrl) {
+        showToast('请输入有效的网站地址（如 https://example.com）', 'error');
+        return;
+      }
+      var customTitle = $('meeting-link-title').value.trim();
+      var fallbackName = validUrl;
+      try {
+        fallbackName = new URL(validUrl).hostname;
+      } catch (err) {
+        // Keep full URL string.
+      }
+      meetingDraftAttachments.push({
+        id: storage.uid('att'),
+        kind: 'web',
+        name: customTitle || fallbackName,
+        url: validUrl,
+        size: 0,
+        createdAt: new Date().toISOString()
+      });
+      $('meeting-link-title').value = '';
+      $('meeting-link-url').value = '';
+      renderMeetingDraftAttachments();
+      showToast('已添加参考网站链接 🌐', 'success');
+    }
+
+    $('btn-add-meeting-link').addEventListener('click', addMeetingWebsiteLink);
+    $('meeting-link-url').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addMeetingWebsiteLink();
+      }
+    });
+
+    $('btn-save-meeting').addEventListener('click', function () {
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        showToast('请先点击「⏹️ 结束录音」，等录音生成附件后再保存会议记录哦～', 'error');
+        return;
+      }
+      var rawTitle = $('meeting-title-input').value.trim();
+      var rawContent = $('meeting-notes-input').value.trim();
+      if (!rawTitle && !rawContent && meetingDraftAttachments.length === 0) {
+        showToast('先写点会议要点、录段音或传份资料再保存吧～', 'error');
+        return;
+      }
+      var now = new Date();
+      var defaultTitle =
+        '会议记录 ' +
+        storage.pad2(now.getMonth() + 1) +
+        '/' +
+        storage.pad2(now.getDate()) +
+        ' ' +
+        storage.pad2(now.getHours()) +
+        ':' +
+        storage.pad2(now.getMinutes());
+
+      var memo = storage.normalizeMemo({
+        id: storage.uid('memo'),
+        title: rawTitle || defaultTitle,
+        content: rawContent,
+        color: meetingMemoColor,
+        isMeeting: true,
+        meetingTime: storage.toLocalDatetimeValue(now),
+        attachments: meetingDraftAttachments.slice(),
+        source: 'manual'
+      });
+
+      state.memos.unshift(memo);
+      storage.saveState(state);
+
+      $('meeting-title-input').value = '';
+      $('meeting-notes-input').value = '';
+      meetingDraftAttachments = [];
+      renderMeetingDraftAttachments();
+      renderMemos();
+      showToast('会议记录已保存到备忘录 🎙️💗', 'success');
+    });
+
+    $('btn-meeting-to-gemini').addEventListener('click', function () {
+      var title = $('meeting-title-input').value.trim();
+      var notes = $('meeting-notes-input').value.trim();
+      if (!notes && !title) {
+        showToast('请先输入会议要点，再让 Gemini 帮你提取待办哦～', 'error');
+        return;
+      }
+      var attSummary = meetingDraftAttachments.length
+        ? '\n附带资料：' +
+          meetingDraftAttachments
+            .map(function (a) {
+              return a.kind === 'web' ? a.name + '(' + a.url + ')' : a.name;
+            })
+            .join('、')
+        : '';
+      var combined = (title ? '会议主题：' + title + '\n' : '') + notes + attSummary;
+
+      if (state.settings.apiKey) {
+        switchGeminiMode('api');
+        $('gemini-prompt-input').value = '请帮我从以下会议记录中提取待完成事项、已完成事项和重点备忘：\n' + combined;
+        triggerGeminiGenerate();
+      } else {
+        switchGeminiMode('import');
+        $('import-raw-input').value = notes || title;
+        runImportParse(true);
+        showToast('未配置 API Key，已用智能导入为你预览会议条目（可勾选确认加入）');
+      }
     });
 
     // Modals close
@@ -1278,6 +1974,10 @@
       if (!global.confirm('确定要清空所有任务和备忘吗？建议先点「导出 JSON 备份文件」再清空哦！')) {
         return;
       }
+      revokeCachedUrls(Object.keys(objectUrlCache));
+      meetingDraftAttachments = [];
+      renderMeetingDraftAttachments();
+      vault.clearAll();
       var preservedSettings = state.settings;
       state = storage.createEmptyState();
       state.settings = preservedSettings;

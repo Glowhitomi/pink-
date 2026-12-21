@@ -302,12 +302,22 @@
               <h2>随手备忘录</h2>
               <span class="count-pill" id="memo-count">0</span>
             </div>
-            <input
-              type="search"
-              id="memo-search-input"
-              class="search-input compact-search"
-              placeholder="搜索备忘..."
-            />
+            <div class="memo-header-tools">
+              <div class="mode-switch" role="tablist" aria-label="备忘模式切换">
+                <button type="button" class="mode-tab active" id="btn-memo-mode-note" data-memo-mode="note">
+                  🍓 便签
+                </button>
+                <button type="button" class="mode-tab" id="btn-memo-mode-meeting" data-memo-mode="meeting">
+                  🎙️ 会议模式
+                </button>
+              </div>
+              <input
+                type="search"
+                id="memo-search-input"
+                class="search-input compact-search"
+                placeholder="搜索备忘..."
+              />
+            </div>
           </div>
 
           <form id="memo-form" class="memo-quick-form">
@@ -335,6 +345,103 @@
               <button type="submit" class="primary-btn small-btn">💗 贴上便签</button>
             </div>
           </form>
+
+          <!-- Meeting Mode Composer -->
+          <div id="meeting-mode-box" class="meeting-box hidden">
+            <div class="meeting-top-row">
+              <input
+                type="text"
+                id="meeting-title-input"
+                class="text-input"
+                placeholder="会议主题（如：周一项目进度会，不填则自动带当前时间）"
+                maxlength="60"
+              />
+              <div class="meeting-quick-tools">
+                <button type="button" class="chip-btn" id="btn-insert-timestamp">⏰ 插入时间点</button>
+                <button type="button" class="chip-btn" id="btn-insert-bullet">• 记一条要点</button>
+              </div>
+            </div>
+
+            <textarea
+              id="meeting-notes-input"
+              class="textarea-input meeting-textarea"
+              rows="6"
+              placeholder="🎙️ 开会啦！直接在这里记下会议要点、决策结论、谁负责什么……&#10;• 提示：记完可以点下方「✨ 提取待办到任务表」，让 Gemini 帮你自动变成待完成事项哦！"
+            ></textarea>
+
+            <!-- Meeting Audio Recording Bar -->
+            <div class="meeting-audio-bar">
+              <div class="audio-controls-left">
+                <button type="button" class="secondary-btn small-btn" id="btn-record-toggle">
+                  🎙️ 开始录音
+                </button>
+                <button type="button" class="ghost-btn small-btn hidden" id="btn-record-pause">
+                  ⏸️ 暂停
+                </button>
+                <span class="record-status" id="record-status-pill">
+                  <span class="record-dot" id="record-dot"></span>
+                  <span id="record-timer">00:00</span>
+                </span>
+              </div>
+              <button type="button" class="chip-btn" id="btn-speech-toggle" title="用浏览器麦克风实时把语音转成文字记录（Chrome/Edge 支持较好）">
+                🗣️ 边说边转文字
+              </button>
+            </div>
+
+            <!-- File & Website Upload Area -->
+            <div class="meeting-upload-box">
+              <label class="dropzone-area" id="meeting-dropzone" for="meeting-file-input">
+                <input
+                  type="file"
+                  id="meeting-file-input"
+                  multiple
+                  accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,.html,.htm,.webloc,.url,image/*,audio/*"
+                  hidden
+                />
+                <span class="dropzone-icon">📎</span>
+                <span class="dropzone-text">点击上传或直接拖入文件：<strong>PDF / Word / Excel / 图片 / 网页快捷方式</strong></span>
+              </label>
+
+              <div class="link-adder-row">
+                <input
+                  type="text"
+                  id="meeting-link-title"
+                  class="text-input link-title-input"
+                  placeholder="网站名称（选填）"
+                  maxlength="40"
+                />
+                <input
+                  type="url"
+                  id="meeting-link-url"
+                  class="text-input link-url-input"
+                  placeholder="添加参考网站链接，如 https://..."
+                />
+                <button type="button" class="secondary-btn small-btn" id="btn-add-meeting-link">
+                  🔗 添加网站
+                </button>
+              </div>
+            </div>
+
+            <!-- Draft Attachments Preview -->
+            <div id="meeting-draft-attachments" class="draft-attachments hidden"></div>
+
+            <div class="meeting-footer-bar">
+              <div class="color-dots" id="meeting-color-dots" role="radiogroup" aria-label="会议便签颜色">
+                <button type="button" class="color-dot pink active" data-color="pink" title="草莓粉"></button>
+                <button type="button" class="color-dot peach" data-color="peach" title="蜜桃橘"></button>
+                <button type="button" class="color-dot lavender" data-color="lavender" title="香芋紫"></button>
+                <button type="button" class="color-dot butter" data-color="butter" title="奶油黄"></button>
+              </div>
+              <div class="meeting-submit-actions">
+                <button type="button" class="secondary-btn small-btn" id="btn-meeting-to-gemini">
+                  ✨ 提取待办到任务表
+                </button>
+                <button type="button" class="primary-btn small-btn" id="btn-save-meeting">
+                  💗 保存会议记录
+                </button>
+              </div>
+            </div>
+          </div>
 
           <div class="memo-grid" id="memo-list"></div>
         </section>
@@ -489,7 +596,7 @@
       </div>
       <div class="modal-body">
         <p class="modal-desc">
-          所有任务和备忘平时会自动保存在当前浏览器的本地存储中。建议每周导出一次备份文件保存，换电脑或清理浏览器缓存时可以随时恢复～
+          所有任务、文字备忘与网站链接会自动保存在浏览器本地，建议定期导出 JSON 备份。会议录音、PDF、Word、Excel 与图片等较大文件保存在浏览器专属文件库（IndexedDB）中，可在对应便签上直接播放或下载。
         </p>
         <div class="backup-actions-grid">
           <button type="button" class="primary-btn" id="btn-export-json">
@@ -530,6 +637,21 @@
         </div>
       </div>
     </div>
+
+    <!-- Attachment Preview Modal -->
+    <div class="modal-card modal-wide hidden" id="modal-preview">
+      <div class="modal-header">
+        <h3 id="preview-title">📎 资料预览</h3>
+        <button type="button" class="close-btn" data-close-modal aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="preview-body" class="preview-stage"></div>
+        <div class="modal-footer">
+          <button type="button" class="ghost-btn" data-close-modal>关闭</button>
+          <a id="preview-download-btn" class="primary-btn small-btn" download>⬇️ 下载保存</a>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Toast Notification & Sparkle Effects -->
@@ -537,6 +659,7 @@
   <div id="sparkle-layer" class="sparkle-layer" aria-hidden="true"></div>
 
   <script src="js/storage.js" defer></script>
+  <script src="js/vault.js" defer></script>
   <script src="js/reminders.js" defer></script>
   <script src="js/gemini.js" defer></script>
   <script src="js/app.js" defer></script>
