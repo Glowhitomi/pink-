@@ -1,0 +1,1313 @@
+(function (global) {
+  'use strict';
+
+  var storage = global.PinkDesk.storage;
+  var reminders = global.PinkDesk.reminders;
+  var gemini = global.PinkDesk.gemini;
+
+  var state = storage.loadState();
+  var activeFilter = 'all';
+  var taskSearchQuery = '';
+  var memoSearchQuery = '';
+  var completedCollapsed = false;
+  var selectedMemoColor = 'pink';
+  var editMemoColor = 'pink';
+  var lastJustAddedIds = {};
+
+  var PRIORITY_META = {
+    high: { label: '🍓 紧急重要', cls: 'badge-high' },
+    medium: { label: '🌸 普通日常', cls: 'badge-medium' },
+    low: { label: '☁️ 缓缓再做', cls: 'badge-low' }
+  };
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (text !== undefined && text !== null) {
+      node.textContent = String(text);
+    }
+    return node;
+  }
+
+  function clearEl(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function showToast(message, type, actionLabel, onAction) {
+    var container = $('toast-container');
+    var toast = el('div', 'toast' + (type ? ' toast-' + type : ''));
+    var textSpan = el('span', '', message);
+    toast.appendChild(textSpan);
+
+    if (actionLabel && typeof onAction === 'function') {
+      var btn = el('button', 'mini-pill-btn', actionLabel);
+      btn.type = 'button';
+      btn.addEventListener('click', function () {
+        onAction();
+        if (toast.parentNode) {
+          toast.parentNode.removeChild(toast);
+        }
+      });
+      toast.appendChild(btn);
+    }
+
+    container.appendChild(toast);
+    setTimeout(function () {
+      if (toast.parentNode) {
+        toast.parentNode.removeChild(toast);
+      }
+    }, actionLabel ? 6500 : 3200);
+  }
+
+  function triggerSparkles(targetEl) {
+    var layer = $('sparkle-layer');
+    var rect = targetEl ? targetEl.getBoundingClientRect() : { left: window.innerWidth / 2, top: window.innerHeight / 2, width: 0, height: 0 };
+    var cx = rect.left + rect.width / 2;
+    var cy = rect.top + rect.height / 2;
+    var icons = ['✨', '🌸', '💗', '⭐', '🍓'];
+
+    for (var i = 0; i < 8; i++) {
+      var p = el('span', 'sparkle-particle', icons[i % icons.length]);
+      var angle = (Math.PI * 2 * i) / 8;
+      var dist = 28 + Math.random() * 28;
+      p.style.left = cx + 'px';
+      p.style.top = cy + 'px';
+      p.style.setProperty('--tx', Math.round(Math.cos(angle) * dist) + 'px');
+      p.style.setProperty('--ty', Math.round(Math.sin(angle) * dist) + 'px');
+      layer.appendChild(p);
+      (function (node) {
+        setTimeout(function () {
+          if (node.parentNode) {
+            node.parentNode.removeChild(node);
+          }
+        }, 800);
+      })(p);
+    }
+  }
+
+  function updateClockAndGreeting() {
+    var now = new Date();
+    var hour = now.getHours();
+    var name = state.settings.userName || '小甜心';
+    var greeting;
+    if (hour < 6) {
+      greeting = '夜深啦，' + name + '，记得早点休息哦';
+    } else if (hour < 12) {
+      greeting = '早安 ' + name + '，今天也要元气满满呀';
+    } else if (hour < 14) {
+      greeting = '午安 ' + name + '，记得按时吃午饭呀';
+    } else if (hour < 18) {
+      greeting = '下午好 ' + name + '，一项一项慢慢搞定吧';
+    } else {
+      greeting = '晚上好 ' + name + '，辛苦啦，别忘了看看今日提醒';
+    }
+
+    var weekdays = ['日', '一', '二', '三', '四', '五', '六'];
+    var clockStr =
+      (now.getMonth() + 1) +
+      '月' +
+      now.getDate() +
+      '日 周' +
+      weekdays[now.getDay()] +
+      ' ' +
+      storage.pad2(now.getHours()) +
+      ':' +
+      storage.pad2(now.getMinutes());
+
+    $('greeting-text').textContent = greeting;
+    $('live-clock').textContent = clockStr;
+  }
+
+  function updateHeaderStatus() {
+    var notifyState = reminders.getNotificationState();
+    var notifyBtn = $('btn-notify-toggle');
+    var notifyText = $('notify-status-text');
+    notifyBtn.classList.remove('active-state');
+
+    if (notifyState === 'granted') {
+      notifyText.textContent = '桌面提醒已开启';
+      notifyBtn.classList.add('active-state');
+    } else if (notifyState === 'denied') {
+      notifyText.textContent = '提醒已被拦截';
+    } else if (notifyState === 'file_restricted') {
+      notifyText.textContent = '本地模式(建议localhost)';
+    } else if (notifyState === 'unsupported') {
+      notifyText.textContent = '不支持桌面通知';
+    } else {
+      notifyText.textContent = '开启桌面提醒';
+    }
+
+    var soundOn = state.settings.soundEnabled !== false;
+    $('sound-icon').textContent = soundOn ? '🎵' : '🔇';
+    $('sound-status-text').textContent = soundOn ? '提示音开' : '已静音';
+
+    var hasKey = Boolean(state.settings.apiKey);
+    var dot = $('api-dot');
+    dot.classList.toggle('connected', hasKey);
+
+    var banner = $('api-status-banner');
+    clearEl(banner);
+    banner.className = 'api-banner ' + (hasKey ? 'ready' : 'missing');
+    if (hasKey) {
+      banner.appendChild(el('span', '', '🟢 已连接模型：' + state.settings.model));
+      var changeBtn = el('button', 'ghost-btn small-btn', '切换模型');
+      changeBtn.type = 'button';
+      changeBtn.addEventListener('click', function () {
+        openModal('modal-settings');
+      });
+      banner.appendChild(changeBtn);
+    } else {
+      banner.appendChild(el('span', '', '🌸 还没填 API Key 哦，可先点右侧「设置」或使用「📋 聊天导入」'));
+      var setBtn = el('button', 'secondary-btn small-btn', '去填写 Key');
+      setBtn.type = 'button';
+      setBtn.addEventListener('click', function () {
+        openModal('modal-settings');
+      });
+      banner.appendChild(setBtn);
+    }
+  }
+
+  function renderReminders() {
+    var container = $('reminder-list');
+    clearEl(container);
+    var list = reminders.getReminderTasks(state.tasks, new Date());
+    $('reminder-count').textContent = String(list.length);
+
+    if (list.length === 0) {
+      var empty = el(
+        'div',
+        'reminder-empty',
+        '🌸 太棒啦！目前没有已置顶或今日到期的紧急事项，安心推进手头工作吧～'
+      );
+      container.appendChild(empty);
+      return;
+    }
+
+    list.forEach(function (entry) {
+      var task = entry.task;
+      var dueInfo = entry.dueInfo;
+
+      var cardClass = 'reminder-card';
+      if (dueInfo.status === 'overdue') {
+        cardClass += ' is-overdue';
+      } else if (dueInfo.status === 'soon') {
+        cardClass += ' is-soon';
+      }
+
+      var card = el('div', cardClass);
+      var main = el('div', 'reminder-card-main');
+      main.appendChild(el('p', 'reminder-card-title', task.title));
+
+      var meta = el('div', 'reminder-meta');
+      var pMeta = PRIORITY_META[task.priority] || PRIORITY_META.medium;
+      meta.appendChild(el('span', 'meta-badge ' + pMeta.cls, pMeta.label));
+
+      if (dueInfo.label) {
+        meta.appendChild(
+          el(
+            'span',
+            'meta-badge badge-due' + (dueInfo.status === 'overdue' ? ' overdue' : ''),
+            '⏰ ' + dueInfo.label
+          )
+        );
+      }
+      if (task.pinned) {
+        meta.appendChild(el('span', 'meta-badge badge-tag', '📌 置顶'));
+      }
+      main.appendChild(meta);
+
+      var actions = el('div', 'reminder-actions');
+      var doneBtn = el('button', 'icon-action-btn', '✅');
+      doneBtn.type = 'button';
+      doneBtn.title = '标记为已完成';
+      doneBtn.addEventListener('click', function (e) {
+        toggleTaskComplete(task.id, e.currentTarget);
+      });
+
+      var unpinBtn = el('button', 'icon-action-btn', task.pinned ? '📌' : '✏️');
+      unpinBtn.type = 'button';
+      unpinBtn.title = task.pinned ? '取消置顶' : '编辑任务';
+      unpinBtn.addEventListener('click', function () {
+        if (task.pinned) {
+          task.pinned = false;
+          storage.saveState(state);
+          renderAll();
+          showToast('已从提醒区取消置顶');
+        } else {
+          openEditTaskModal(task.id);
+        }
+      });
+
+      actions.appendChild(doneBtn);
+      actions.appendChild(unpinBtn);
+      card.appendChild(main);
+      card.appendChild(actions);
+      container.appendChild(card);
+    });
+  }
+
+  function formatShortDate(isoStr) {
+    if (!isoStr) {
+      return '';
+    }
+    var d = new Date(isoStr);
+    if (isNaN(d.getTime())) {
+      return '';
+    }
+    var now = new Date();
+    var time = storage.pad2(d.getHours()) + ':' + storage.pad2(d.getMinutes());
+    if (reminders.isSameLocalDay(d, now)) {
+      return '今天 ' + time;
+    }
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + time;
+  }
+
+  function matchesTaskFilter(task, now) {
+    if (taskSearchQuery) {
+      var q = taskSearchQuery.toLowerCase();
+      var hay = (task.title + ' ' + (task.tag || '')).toLowerCase();
+      if (hay.indexOf(q) === -1) {
+        return false;
+      }
+    }
+    if (activeFilter === 'high') {
+      return task.priority === 'high';
+    }
+    if (activeFilter === 'gemini') {
+      return task.source === 'gemini';
+    }
+    if (activeFilter === 'today') {
+      var due = reminders.evaluateDueStatus(task, now);
+      return due.status === 'today' || due.status === 'soon' || due.status === 'overdue';
+    }
+    return true;
+  }
+
+  function buildTaskElement(task, now) {
+    var dueInfo = reminders.evaluateDueStatus(task, now);
+    var li = el(
+      'li',
+      'task-item priority-' +
+        task.priority +
+        (task.completed ? ' is-completed' : '') +
+        (dueInfo.status === 'overdue' && !task.completed ? ' is-overdue' : '') +
+        (lastJustAddedIds[task.id] ? ' just-added' : '')
+    );
+
+    var left = el('div', 'task-left');
+
+    var checkBtn = el('button', 'cute-check' + (task.completed ? ' checked' : ''));
+    checkBtn.type = 'button';
+    checkBtn.setAttribute('aria-label', task.completed ? '取消完成' : '标记完成');
+    if (task.completed) {
+      checkBtn.innerHTML =
+        '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="3.5 8.5 6.5 11.5 12.5 4.5"/></svg>';
+    }
+    checkBtn.addEventListener('click', function (e) {
+      toggleTaskComplete(task.id, e.currentTarget);
+    });
+
+    var body = el('div', 'task-body');
+    body.appendChild(el('div', 'task-title', task.title));
+
+    var meta = el('div', 'task-meta');
+    var pMeta = PRIORITY_META[task.priority] || PRIORITY_META.medium;
+    meta.appendChild(el('span', 'meta-badge ' + pMeta.cls, pMeta.label));
+
+    if (dueInfo.label && !task.completed) {
+      meta.appendChild(
+        el(
+          'span',
+          'meta-badge badge-due' + (dueInfo.status === 'overdue' ? ' overdue' : ''),
+          '⏰ ' + dueInfo.label
+        )
+      );
+    }
+
+    if (task.completed && task.completedAt) {
+      meta.appendChild(el('span', 'meta-badge badge-done-time', '✓ 完成于 ' + formatShortDate(task.completedAt)));
+    }
+
+    if (task.tag) {
+      meta.appendChild(el('span', 'meta-badge badge-tag', '#' + task.tag));
+    }
+
+    if (task.source === 'gemini') {
+      meta.appendChild(el('span', 'meta-badge badge-gemini', '✨ Gemini'));
+    }
+
+    body.appendChild(meta);
+    left.appendChild(checkBtn);
+    left.appendChild(body);
+
+    var actions = el('div', 'task-actions');
+
+    if (!task.completed) {
+      var pinBtn = el('button', 'icon-action-btn' + (task.pinned ? ' pinned' : ''), '📌');
+      pinBtn.type = 'button';
+      pinBtn.title = task.pinned ? '取消置顶提醒' : '置顶到顶部提醒区';
+      pinBtn.addEventListener('click', function () {
+        task.pinned = !task.pinned;
+        storage.saveState(state);
+        renderAll();
+      });
+      actions.appendChild(pinBtn);
+    }
+
+    var editBtn = el('button', 'icon-action-btn', '✏️');
+    editBtn.type = 'button';
+    editBtn.title = '编辑任务';
+    editBtn.addEventListener('click', function () {
+      openEditTaskModal(task.id);
+    });
+
+    var delBtn = el('button', 'icon-action-btn', '🗑️');
+    delBtn.type = 'button';
+    delBtn.title = '删除任务';
+    delBtn.addEventListener('click', function () {
+      state.tasks = state.tasks.filter(function (t) {
+        return t.id !== task.id;
+      });
+      storage.saveState(state);
+      renderAll();
+      showToast('已删除任务');
+    });
+
+    actions.appendChild(editBtn);
+    actions.appendChild(delBtn);
+
+    li.appendChild(left);
+    li.appendChild(actions);
+    return li;
+  }
+
+  function renderTasks() {
+    var now = new Date();
+    var pendingEl = $('pending-list');
+    var completedEl = $('completed-list');
+    clearEl(pendingEl);
+    clearEl(completedEl);
+
+    var allPending = state.tasks.filter(function (t) {
+      return !t.completed;
+    });
+    var allCompleted = state.tasks.filter(function (t) {
+      return t.completed;
+    });
+
+    var totalCount = state.tasks.length;
+    var doneCount = allCompleted.length;
+    var pct = totalCount === 0 ? 0 : Math.round((doneCount / totalCount) * 100);
+    $('progress-text').textContent = '完成度 ' + doneCount + '/' + totalCount + ' (' + pct + '%)';
+    $('progress-fill').style.width = pct + '%';
+
+    var priorityOrder = { high: 3, medium: 2, low: 1 };
+    var visiblePending = allPending
+      .filter(function (t) {
+        return matchesTaskFilter(t, now);
+      })
+      .sort(function (a, b) {
+        if (a.pinned !== b.pinned) {
+          return a.pinned ? -1 : 1;
+        }
+        var pa = priorityOrder[a.priority] || 0;
+        var pb = priorityOrder[b.priority] || 0;
+        if (pa !== pb) {
+          return pb - pa;
+        }
+        if (a.dueAt && b.dueAt) {
+          return a.dueAt.localeCompare(b.dueAt);
+        }
+        if (a.dueAt !== b.dueAt) {
+          return a.dueAt ? -1 : 1;
+        }
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+
+    var visibleCompleted = allCompleted
+      .filter(function (t) {
+        return matchesTaskFilter(t, now);
+      })
+      .sort(function (a, b) {
+        return (b.completedAt || '').localeCompare(a.completedAt || '');
+      });
+
+    $('pending-count').textContent = String(visiblePending.length);
+    $('completed-count').textContent = String(visibleCompleted.length);
+
+    if (visiblePending.length === 0) {
+      pendingEl.appendChild(
+        el('li', 'empty-state', '🎀 当前筛选下没有待完成事项啦，可以在上方添加或让 Gemini 帮你生成～')
+      );
+    } else {
+      visiblePending.forEach(function (task) {
+        pendingEl.appendChild(buildTaskElement(task, now));
+      });
+    }
+
+    if (visibleCompleted.length === 0) {
+      completedEl.appendChild(el('li', 'empty-state', '还没有已完成记录，完成一项后会乖乖躺在这里✨'));
+    } else {
+      visibleCompleted.forEach(function (task) {
+        completedEl.appendChild(buildTaskElement(task, now));
+      });
+    }
+
+    completedEl.classList.toggle('hidden', completedCollapsed);
+    $('completed-chevron').classList.toggle('collapsed', completedCollapsed);
+    $('btn-toggle-completed').setAttribute('aria-expanded', String(!completedCollapsed));
+  }
+
+  function renderMemos() {
+    var container = $('memo-list');
+    clearEl(container);
+
+    var filtered = state.memos
+      .filter(function (m) {
+        if (!memoSearchQuery) {
+          return true;
+        }
+        var q = memoSearchQuery.toLowerCase();
+        return (m.title + ' ' + m.content).toLowerCase().indexOf(q) !== -1;
+      })
+      .sort(function (a, b) {
+        if (a.pinned !== b.pinned) {
+          return a.pinned ? -1 : 1;
+        }
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      });
+
+    $('memo-count').textContent = String(state.memos.length);
+
+    if (filtered.length === 0) {
+      var empty = el('div', 'empty-state', '🍓 还没有相关备忘，随时在上面贴一张小便签吧～');
+      empty.style.gridColumn = '1 / -1';
+      container.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach(function (memo) {
+      var card = el('article', 'memo-card color-' + memo.color);
+
+      var header = el('div', 'memo-card-header');
+      header.appendChild(el('h4', 'memo-card-title', memo.title || (memo.pinned ? '📌 置顶便签' : '🍓 小便签')));
+
+      var pinBtn = el('button', 'icon-action-btn' + (memo.pinned ? ' pinned' : ''), '📌');
+      pinBtn.type = 'button';
+      pinBtn.title = memo.pinned ? '取消置顶' : '置顶便签';
+      pinBtn.addEventListener('click', function () {
+        memo.pinned = !memo.pinned;
+        memo.updatedAt = new Date().toISOString();
+        storage.saveState(state);
+        renderMemos();
+      });
+      header.appendChild(pinBtn);
+      card.appendChild(header);
+
+      card.appendChild(el('p', 'memo-card-content', memo.content));
+
+      var footer = el('div', 'memo-card-footer');
+      footer.appendChild(el('span', 'memo-date', formatShortDate(memo.updatedAt || memo.createdAt)));
+
+      var actions = el('div', 'memo-actions');
+      var convertBtn = el('button', 'mini-pill-btn', '转为待办');
+      convertBtn.type = 'button';
+      convertBtn.title = '把这条备忘转为待完成任务';
+      convertBtn.addEventListener('click', function () {
+        var title = memo.title ? memo.title + '：' + memo.content : memo.content;
+        var newTask = storage.normalizeTask({
+          id: storage.uid('task'),
+          title: title.slice(0, 160),
+          priority: 'medium',
+          tag: '备忘转化',
+          source: memo.source || 'manual'
+        });
+        state.tasks.unshift(newTask);
+        lastJustAddedIds = {};
+        lastJustAddedIds[newTask.id] = true;
+        storage.saveState(state);
+        renderAll();
+        showToast('已转为待完成任务 ✨', 'success');
+      });
+
+      var editBtn = el('button', 'icon-action-btn', '✏️');
+      editBtn.type = 'button';
+      editBtn.title = '编辑便签';
+      editBtn.addEventListener('click', function () {
+        openEditMemoModal(memo.id);
+      });
+
+      var delBtn = el('button', 'icon-action-btn', '🗑️');
+      delBtn.type = 'button';
+      delBtn.title = '删除便签';
+      delBtn.addEventListener('click', function () {
+        state.memos = state.memos.filter(function (m) {
+          return m.id !== memo.id;
+        });
+        storage.saveState(state);
+        renderMemos();
+        showToast('已撕掉这条便签');
+      });
+
+      actions.appendChild(convertBtn);
+      actions.appendChild(editBtn);
+      actions.appendChild(delBtn);
+      footer.appendChild(actions);
+      card.appendChild(footer);
+      container.appendChild(card);
+    });
+  }
+
+  function renderAll() {
+    updateHeaderStatus();
+    renderReminders();
+    renderTasks();
+    renderMemos();
+    lastJustAddedIds = {};
+  }
+
+  function toggleTaskComplete(taskId, anchorEl) {
+    var target = state.tasks.find(function (t) {
+      return t.id === taskId;
+    });
+    if (!target) {
+      return;
+    }
+    target.completed = !target.completed;
+    target.completedAt = target.completed ? new Date().toISOString() : '';
+    storage.saveState(state);
+    if (target.completed) {
+      triggerSparkles(anchorEl);
+      showToast('太棒了！又完成了一项任务 🎉', 'success');
+    }
+    renderAll();
+  }
+
+  /* Modal Helpers */
+  function openModal(modalId) {
+    var backdrop = $('modal-backdrop');
+    backdrop.classList.remove('hidden');
+    var cards = backdrop.querySelectorAll('.modal-card');
+    for (var i = 0; i < cards.length; i++) {
+      cards[i].classList.toggle('hidden', cards[i].id !== modalId);
+    }
+
+    if (modalId === 'modal-settings') {
+      populateSettingsModal();
+    }
+  }
+
+  function closeModal() {
+    $('modal-backdrop').classList.add('hidden');
+  }
+
+  function openEditTaskModal(taskId) {
+    var task = state.tasks.find(function (t) {
+      return t.id === taskId;
+    });
+    if (!task) {
+      return;
+    }
+    $('edit-task-id').value = task.id;
+    $('edit-task-title').value = task.title;
+    $('edit-task-priority').value = task.priority;
+    $('edit-task-tag').value = task.tag || '';
+    $('edit-task-due').value = task.dueAt || '';
+    $('edit-task-pin').checked = Boolean(task.pinned);
+    openModal('modal-edit-task');
+  }
+
+  function openEditMemoModal(memoId) {
+    var memo = state.memos.find(function (m) {
+      return m.id === memoId;
+    });
+    if (!memo) {
+      return;
+    }
+    $('edit-memo-id').value = memo.id;
+    $('edit-memo-title').value = memo.title || '';
+    $('edit-memo-content').value = memo.content || '';
+    $('edit-memo-pin').checked = Boolean(memo.pinned);
+    editMemoColor = memo.color || 'pink';
+    updateColorDots($('edit-memo-colors'), editMemoColor);
+    openModal('modal-edit-memo');
+  }
+
+  function updateColorDots(container, activeColor) {
+    var dots = container.querySelectorAll('.color-dot');
+    for (var i = 0; i < dots.length; i++) {
+      dots[i].classList.toggle('active', dots[i].dataset.color === activeColor);
+    }
+  }
+
+  function populateModelDropdown(modelsList, currentModel) {
+    var select = $('setting-model-select');
+    var customInput = $('setting-model-custom');
+    clearEl(select);
+
+    var defaults = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    var combined = [];
+    var seen = {};
+    (modelsList && modelsList.length ? modelsList : defaults).forEach(function (m) {
+      if (!seen[m]) {
+        seen[m] = true;
+        combined.push(m);
+      }
+    });
+    if (currentModel && !seen[currentModel] && currentModel !== 'custom') {
+      combined.unshift(currentModel);
+    }
+
+    combined.forEach(function (m) {
+      var opt = document.createElement('option');
+      opt.value = m;
+      opt.textContent = m;
+      select.appendChild(opt);
+    });
+
+    var customOpt = document.createElement('option');
+    customOpt.value = 'custom';
+    customOpt.textContent = '手动输入其他模型名...';
+    select.appendChild(customOpt);
+
+    if (currentModel && combined.indexOf(currentModel) !== -1) {
+      select.value = currentModel;
+      customInput.classList.add('hidden');
+    } else {
+      select.value = 'custom';
+      customInput.value = currentModel || '';
+      customInput.classList.remove('hidden');
+    }
+  }
+
+  function populateSettingsModal() {
+    $('setting-username').value = state.settings.userName || '';
+    $('setting-api-key').value = state.settings.apiKey || '';
+    $('setting-api-key').type = 'password';
+    $('btn-toggle-key-vis').textContent = '👁️ 显示';
+    $('settings-test-result').classList.add('hidden');
+    populateModelDropdown(state.settings.cachedModels, state.settings.model);
+  }
+
+  /* Batch Preview & Undo Result UI */
+  function commitBatchAndRenderResult(batch, containerEl, sourceLabel) {
+    var summary = storage.applyBatchItems(state, batch, sourceLabel);
+    lastJustAddedIds = {};
+    summary.addedTaskIds.forEach(function (id) {
+      lastJustAddedIds[id] = true;
+    });
+    renderAll();
+
+    clearEl(containerEl);
+    containerEl.classList.remove('hidden');
+
+    var row = el('div', 'result-summary-row');
+    row.appendChild(
+      el(
+        'span',
+        '',
+        '✨ 已自动加入：待办 ' +
+          summary.addedTodoCount +
+          ' 条 · 已完成 ' +
+          summary.addedDoneCount +
+          ' 条 · 备忘 ' +
+          summary.addedMemoCount +
+          ' 条'
+      )
+    );
+
+    var undoBtn = el('button', 'ghost-btn small-btn danger-text', '↩️ 撤销本次新增');
+    undoBtn.type = 'button';
+    undoBtn.addEventListener('click', function () {
+      if (storage.undoBatch(state, summary.historyId)) {
+        containerEl.classList.add('hidden');
+        renderAll();
+        showToast('已撤销刚才的新增内容');
+      }
+    });
+    row.appendChild(undoBtn);
+    containerEl.appendChild(row);
+    showToast('已同步新增到工作台！🎀', 'success');
+  }
+
+  function renderBatchPreview(batch, containerEl, sourceLabel) {
+    clearEl(containerEl);
+    containerEl.classList.remove('hidden');
+
+    var total = batch.todos.length + batch.done.length + batch.memos.length;
+    if (total === 0) {
+      containerEl.appendChild(el('div', '', '没有识别到可导入的条目，换一种列表格式试试看～'));
+      return;
+    }
+
+    var header = el('div', 'result-summary-row');
+    header.appendChild(el('span', '', '👀 预览识别结果（勾选需要加入的项）：'));
+    containerEl.appendChild(header);
+
+    var list = el('div', 'preview-list');
+    var selections = { todos: [], done: [], memos: [] };
+
+    function addPreviewRow(groupKey, item, badgeText, labelText) {
+      var row = el('label', 'preview-item');
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = true;
+      row.appendChild(cb);
+      row.appendChild(el('span', 'meta-badge badge-medium', badgeText));
+      row.appendChild(el('span', '', labelText));
+      list.appendChild(row);
+      selections[groupKey].push({ cb: cb, item: item });
+    }
+
+    batch.todos.forEach(function (t) {
+      addPreviewRow('todos', t, '待完成', t.title + (t.dueAt ? ' (' + t.dueAt.replace('T', ' ') + ')' : ''));
+    });
+    batch.done.forEach(function (d) {
+      addPreviewRow('done', d, '已完成', d.title);
+    });
+    batch.memos.forEach(function (m) {
+      addPreviewRow('memos', m, '备忘录', (m.title ? m.title + '：' : '') + m.content);
+    });
+
+    containerEl.appendChild(list);
+
+    var footer = el('div', 'gemini-action-row');
+    var cancelBtn = el('button', 'ghost-btn small-btn', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', function () {
+      containerEl.classList.add('hidden');
+    });
+
+    var confirmBtn = el('button', 'primary-btn small-btn', '✅ 确认加入选中的事项');
+    confirmBtn.type = 'button';
+    confirmBtn.addEventListener('click', function () {
+      var chosen = {
+        todos: selections.todos.filter(function (s) { return s.cb.checked; }).map(function (s) { return s.item; }),
+        done: selections.done.filter(function (s) { return s.cb.checked; }).map(function (s) { return s.item; }),
+        memos: selections.memos.filter(function (s) { return s.cb.checked; }).map(function (s) { return s.item; })
+      };
+      commitBatchAndRenderResult(chosen, containerEl, sourceLabel);
+    });
+
+    footer.appendChild(cancelBtn);
+    footer.appendChild(confirmBtn);
+    containerEl.appendChild(footer);
+  }
+
+  /* Event Bindings */
+  function bindEvents() {
+    // Header buttons
+    $('btn-notify-toggle').addEventListener('click', function () {
+      var current = reminders.getNotificationState();
+      if (current === 'file_restricted') {
+        showToast('提示：直接双击打开本地文件会被浏览器限制弹窗提醒，建议用 localhost 或 GitHub Pages 打开哦～', 'error');
+        return;
+      }
+      if (current === 'denied') {
+        showToast('浏览器通知权限已被禁用，请点击地址栏左侧的锁/设置图标开启通知权限', 'error');
+        return;
+      }
+      reminders.requestDesktopPermission().then(function (perm) {
+        updateHeaderStatus();
+        if (perm === 'granted') {
+          reminders.sendDesktopNotification('PinkDesk 桌面提醒已就绪 🎀', '重要任务到期时我会弹窗提醒你哦～');
+          showToast('桌面提醒已开启！🔔', 'success');
+        } else {
+          showToast('未能获取桌面通知权限，页面内强提醒依然会正常显示');
+        }
+      });
+    });
+
+    $('btn-sound-toggle').addEventListener('click', function () {
+      state.settings.soundEnabled = !state.settings.soundEnabled;
+      storage.saveState(state);
+      updateHeaderStatus();
+      if (state.settings.soundEnabled) {
+        reminders.playGentleChime();
+      }
+    });
+
+    $('btn-backup').addEventListener('click', function () {
+      openModal('modal-backup');
+    });
+
+    $('btn-settings').addEventListener('click', function () {
+      openModal('modal-settings');
+    });
+
+    $('btn-guide').addEventListener('click', function () {
+      openModal('modal-guide');
+    });
+
+    $('btn-test-reminder').addEventListener('click', function () {
+      if (state.settings.soundEnabled) {
+        reminders.playGentleChime();
+      }
+      var sent = reminders.sendDesktopNotification('PinkDesk 提醒测试 ✨', '这是一条测试提醒，到点就会这样通知你哦！');
+      if (sent) {
+        showToast('已发送测试桌面通知并播放提示音 🔔', 'success');
+      } else {
+        showToast('已播放提示音！如需桌面弹窗，请先点击顶部「🔔 开启桌面提醒」');
+      }
+    });
+
+    // Quick time preset chips
+    var presetBtns = document.querySelectorAll('.preset-chips .chip-btn');
+    for (var i = 0; i < presetBtns.length; i++) {
+      presetBtns[i].addEventListener('click', function (e) {
+        var preset = e.currentTarget.dataset.preset;
+        var now = new Date();
+        if (preset === 'clear') {
+          $('task-due-input').value = '';
+          return;
+        }
+        var target = now;
+        if (preset === '30m') {
+          target = new Date(now.getTime() + 30 * 60 * 1000);
+        } else if (preset === 'today18') {
+          target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 18, 0, 0);
+        } else if (preset === 'tomorrow10') {
+          target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 10, 0, 0);
+        }
+        $('task-due-input').value = storage.toLocalDatetimeValue(target);
+      });
+    }
+
+    // Quick Add Task Form
+    $('quick-add-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var title = $('task-title-input').value.trim();
+      if (!title) {
+        return;
+      }
+      var newTask = storage.normalizeTask({
+        id: storage.uid('task'),
+        title: title,
+        priority: $('task-priority-input').value,
+        dueAt: $('task-due-input').value,
+        tag: $('task-tag-input').value.trim(),
+        pinned: $('task-pin-input').checked,
+        source: 'manual'
+      });
+      state.tasks.unshift(newTask);
+      lastJustAddedIds = {};
+      lastJustAddedIds[newTask.id] = true;
+      storage.saveState(state);
+
+      $('task-title-input').value = '';
+      $('task-pin-input').checked = false;
+      renderAll();
+      showToast('已记下新任务 ✨', 'success');
+    });
+
+    // Search & Filter
+    $('task-search-input').addEventListener('input', function (e) {
+      taskSearchQuery = e.target.value.trim();
+      renderTasks();
+    });
+
+    var filterTabs = document.querySelectorAll('.filter-tab');
+    for (var f = 0; f < filterTabs.length; f++) {
+      filterTabs[f].addEventListener('click', function (e) {
+        for (var j = 0; j < filterTabs.length; j++) {
+          filterTabs[j].classList.remove('active');
+        }
+        e.currentTarget.classList.add('active');
+        activeFilter = e.currentTarget.dataset.filter;
+        renderTasks();
+      });
+    }
+
+    $('btn-toggle-completed').addEventListener('click', function () {
+      completedCollapsed = !completedCollapsed;
+      renderTasks();
+    });
+
+    $('btn-clear-completed').addEventListener('click', function () {
+      var doneCount = state.tasks.filter(function (t) { return t.completed; }).length;
+      if (doneCount === 0) {
+        showToast('暂时没有已完成事项需要清理～');
+        return;
+      }
+      if (!global.confirm('确定要清空所有 ' + doneCount + ' 条已完成事项吗？')) {
+        return;
+      }
+      state.tasks = state.tasks.filter(function (t) {
+        return !t.completed;
+      });
+      storage.saveState(state);
+      renderAll();
+      showToast('已完成列表已清空 🧹');
+    });
+
+    // Gemini Mode Tabs
+    var modeTabs = document.querySelectorAll('.mode-tab');
+    for (var m = 0; m < modeTabs.length; m++) {
+      modeTabs[m].addEventListener('click', function (e) {
+        var mode = e.currentTarget.dataset.mode;
+        for (var k = 0; k < modeTabs.length; k++) {
+          modeTabs[k].classList.toggle('active', modeTabs[k].dataset.mode === mode);
+        }
+        $('panel-gemini-api').classList.toggle('hidden', mode !== 'api');
+        $('panel-gemini-import').classList.toggle('hidden', mode !== 'import');
+      });
+    }
+
+    // Example prompt chips
+    var exampleChips = document.querySelectorAll('.example-chips .chip-btn');
+    for (var ex = 0; ex < exampleChips.length; ex++) {
+      exampleChips[ex].addEventListener('click', function (e) {
+        $('gemini-prompt-input').value = e.currentTarget.dataset.example;
+        $('gemini-prompt-input').focus();
+      });
+    }
+
+    // Mode A: Call Gemini API
+    $('btn-gemini-generate').addEventListener('click', function () {
+      var btn = $('btn-gemini-generate');
+      var input = $('gemini-prompt-input').value;
+      var autoApply = $('gemini-auto-apply').checked;
+      var resultBox = $('gemini-result-box');
+
+      btn.disabled = true;
+      btn.textContent = '✨ Gemini 思考中...';
+      resultBox.classList.add('hidden');
+
+      gemini
+        .callGeminiGenerate(input, state.settings)
+        .then(function (batch) {
+          if (autoApply) {
+            commitBatchAndRenderResult(batch, resultBox, 'Gemini API');
+            $('gemini-prompt-input').value = '';
+          } else {
+            renderBatchPreview(batch, resultBox, 'Gemini API');
+          }
+        })
+        .catch(function (err) {
+          showToast(err.message || '生成失败，请重试', 'error');
+        })
+        .finally(function () {
+          btn.disabled = false;
+          btn.textContent = '✨ 生成并同步';
+        });
+    });
+
+    // Mode C: Copy Magic Prompt & Smart Import
+    $('btn-copy-magic-prompt').addEventListener('click', function () {
+      var promptText = gemini.getMagicPrompt();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard
+          .writeText(promptText)
+          .then(function () {
+            showToast('已复制魔法指令！去粘贴给 Gemini 吧 📋', 'success');
+          })
+          .catch(function () {
+            $('import-raw-input').value = promptText;
+            showToast('已将指令放到下方输入框，可直接全选复制');
+          });
+      } else {
+        $('import-raw-input').value = promptText;
+        showToast('已将指令放到下方输入框，可直接全选复制');
+      }
+    });
+
+    function runImportParse(previewOnly) {
+      var raw = $('import-raw-input').value.trim();
+      if (!raw) {
+        showToast('请先粘贴 Gemini 的回复内容～', 'error');
+        return;
+      }
+      var batch = gemini.parseImportedText(raw, new Date());
+      var resultBox = $('import-result-box');
+      if (!batch.todos.length && !batch.done.length && !batch.memos.length) {
+        showToast('未能识别出有效的任务或备忘格式，请检查文本内容', 'error');
+        return;
+      }
+      if (previewOnly) {
+        renderBatchPreview(batch, resultBox, 'Gemini 聊天导入');
+      } else {
+        commitBatchAndRenderResult(batch, resultBox, 'Gemini 聊天导入');
+        $('import-raw-input').value = '';
+      }
+    }
+
+    $('btn-import-parse').addEventListener('click', function () {
+      runImportParse(false);
+    });
+
+    $('btn-import-preview').addEventListener('click', function () {
+      runImportParse(true);
+    });
+
+    // Memos
+    var memoColorsContainer = document.querySelector('#memo-form .color-dots');
+    memoColorsContainer.addEventListener('click', function (e) {
+      if (e.target.classList.contains('color-dot')) {
+        selectedMemoColor = e.target.dataset.color;
+        updateColorDots(memoColorsContainer, selectedMemoColor);
+      }
+    });
+
+    $('memo-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var content = $('memo-content-input').value.trim();
+      if (!content) {
+        return;
+      }
+      var memo = storage.normalizeMemo({
+        id: storage.uid('memo'),
+        title: $('memo-title-input').value.trim(),
+        content: content,
+        color: selectedMemoColor,
+        source: 'manual'
+      });
+      state.memos.unshift(memo);
+      storage.saveState(state);
+      $('memo-title-input').value = '';
+      $('memo-content-input').value = '';
+      renderMemos();
+      showToast('已贴上新便签 🍓', 'success');
+    });
+
+    $('memo-search-input').addEventListener('input', function (e) {
+      memoSearchQuery = e.target.value.trim();
+      renderMemos();
+    });
+
+    // Modals close
+    var closeBtns = document.querySelectorAll('[data-close-modal]');
+    for (var c = 0; c < closeBtns.length; c++) {
+      closeBtns[c].addEventListener('click', closeModal);
+    }
+
+    $('modal-backdrop').addEventListener('click', function (e) {
+      if (e.target === $('modal-backdrop')) {
+        closeModal();
+      }
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        closeModal();
+      }
+    });
+
+    // Edit Task Submit
+    $('edit-task-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var id = $('edit-task-id').value;
+      var task = state.tasks.find(function (t) { return t.id === id; });
+      if (!task) {
+        closeModal();
+        return;
+      }
+      task.title = $('edit-task-title').value.trim() || task.title;
+      task.priority = $('edit-task-priority').value;
+      task.tag = $('edit-task-tag').value.trim();
+      var newDue = $('edit-task-due').value;
+      if (newDue !== task.dueAt) {
+        task.notifiedAt = '';
+      }
+      task.dueAt = newDue;
+      task.pinned = $('edit-task-pin').checked;
+      storage.saveState(state);
+      closeModal();
+      renderAll();
+      showToast('任务修改已保存 ✨', 'success');
+    });
+
+    // Edit Memo Submit
+    $('edit-memo-colors').addEventListener('click', function (e) {
+      if (e.target.classList.contains('color-dot')) {
+        editMemoColor = e.target.dataset.color;
+        updateColorDots($('edit-memo-colors'), editMemoColor);
+      }
+    });
+
+    $('edit-memo-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var id = $('edit-memo-id').value;
+      var memo = state.memos.find(function (m) { return m.id === id; });
+      if (!memo) {
+        closeModal();
+        return;
+      }
+      memo.title = $('edit-memo-title').value.trim();
+      memo.content = $('edit-memo-content').value.trim() || memo.content;
+      memo.color = editMemoColor;
+      memo.pinned = $('edit-memo-pin').checked;
+      memo.updatedAt = new Date().toISOString();
+      storage.saveState(state);
+      closeModal();
+      renderMemos();
+      showToast('便签已更新 💗', 'success');
+    });
+
+    // Settings Modal Logic
+    $('btn-toggle-key-vis').addEventListener('click', function () {
+      var input = $('setting-api-key');
+      var isHidden = input.type === 'password';
+      input.type = isHidden ? 'text' : 'password';
+      $('btn-toggle-key-vis').textContent = isHidden ? '🙈 隐藏' : '👁️ 显示';
+    });
+
+    $('setting-model-select').addEventListener('change', function (e) {
+      var isCustom = e.target.value === 'custom';
+      $('setting-model-custom').classList.toggle('hidden', !isCustom);
+      if (isCustom) {
+        $('setting-model-custom').focus();
+      }
+    });
+
+    function runModelFetchAndTest(isTestButton) {
+      var key = $('setting-api-key').value.trim();
+      var resultEl = $('settings-test-result');
+      resultEl.classList.remove('hidden', 'ok', 'err');
+      resultEl.textContent = '正在连接 Gemini 并拉取可用模型列表...';
+
+      gemini
+        .fetchAvailableModels(key)
+        .then(function (models) {
+          if (models.length === 0) {
+            throw new Error('已连接但未返回支持 generateContent 的模型');
+          }
+          state.settings.cachedModels = models;
+          var currentSelection =
+            $('setting-model-select').value === 'custom'
+              ? $('setting-model-custom').value.trim()
+              : $('setting-model-select').value;
+          var nextModel = models.indexOf(currentSelection) !== -1 ? currentSelection : models[0];
+          populateModelDropdown(models, nextModel);
+
+          resultEl.classList.add('ok');
+          resultEl.textContent =
+            (isTestButton ? '连接成功！' : '已刷新！') +
+            '获取到 ' +
+            models.length +
+            ' 个可用模型，当前选中：' +
+            nextModel;
+        })
+        .catch(function (err) {
+          resultEl.classList.add('err');
+          resultEl.textContent = err.message || '连接失败';
+        });
+    }
+
+    $('btn-fetch-models').addEventListener('click', function () {
+      runModelFetchAndTest(false);
+    });
+
+    $('btn-test-api').addEventListener('click', function () {
+      runModelFetchAndTest(true);
+    });
+
+    $('settings-form').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var selected = $('setting-model-select').value;
+      var chosenModel =
+        selected === 'custom' ? $('setting-model-custom').value.trim() || 'gemini-2.5-flash' : selected;
+
+      state.settings.userName = $('setting-username').value.trim() || '小甜心';
+      state.settings.apiKey = $('setting-api-key').value.trim();
+      state.settings.model = chosenModel;
+      storage.saveState(state);
+      closeModal();
+      updateClockAndGreeting();
+      updateHeaderStatus();
+      showToast('设置已保存 ✨', 'success');
+    });
+
+    // Backup & Restore
+    $('btn-export-json').addEventListener('click', function () {
+      var json = storage.exportBackupPayload(state);
+      var blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      var url = URL.createObjectURL(blob);
+      var now = new Date();
+      var filename =
+        'pinkdesk-backup-' +
+        now.getFullYear() +
+        '-' +
+        storage.pad2(now.getMonth() + 1) +
+        '-' +
+        storage.pad2(now.getDate()) +
+        '.json';
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('备份文件已开始下载 💾', 'success');
+    });
+
+    $('input-import-json').addEventListener('change', function (e) {
+      var file = e.target.files && e.target.files[0];
+      if (!file) {
+        return;
+      }
+      var reader = new FileReader();
+      reader.onload = function () {
+        try {
+          var res = storage.mergeBackupPayload(state, String(reader.result || ''));
+          closeModal();
+          renderAll();
+          showToast(
+            '恢复成功！新增 ' + res.addedTasks + ' 条任务，' + res.addedMemos + ' 条备忘 🎀',
+            'success'
+          );
+        } catch (err) {
+          showToast('备份文件格式不对，恢复失败', 'error');
+        } finally {
+          e.target.value = '';
+        }
+      };
+      reader.readAsText(file, 'utf-8');
+    });
+
+    $('btn-reset-all').addEventListener('click', function () {
+      if (!global.confirm('确定要清空所有任务和备忘吗？建议先点「导出 JSON 备份文件」再清空哦！')) {
+        return;
+      }
+      var preservedSettings = state.settings;
+      state = storage.createEmptyState();
+      state.settings = preservedSettings;
+      storage.saveState(state);
+      closeModal();
+      renderAll();
+      showToast('工作台已清空，祝你全新出发 🌸');
+    });
+  }
+
+  function runHeartbeat() {
+    updateClockAndGreeting();
+    var triggered = reminders.checkDueNotifications(state.tasks, state.settings, function (tasks) {
+      tasks.forEach(function (t) {
+        showToast('⏰ 到时间啦：' + t.title);
+      });
+    });
+    if (triggered.length > 0) {
+      storage.saveState(state);
+    }
+    renderReminders();
+    renderTasks();
+  }
+
+  function init() {
+    bindEvents();
+    updateClockAndGreeting();
+    renderAll();
+    runHeartbeat();
+    setInterval(runHeartbeat, 15000);
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})(window);
