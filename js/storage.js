@@ -107,7 +107,7 @@
   function defaultSettings() {
     return {
       apiKey: '',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       cachedModels: [],
       soundEnabled: true,
       userName: '小甜心'

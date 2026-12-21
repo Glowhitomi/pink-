@@ -653,7 +653,7 @@
     var customInput = $('setting-model-custom');
     clearEl(select);
 
-    var defaults = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    var defaults = ['gemini-3.5-flash-lite', 'gemini-3.5-flash'];
     var combined = [];
     var seen = {};
     (modelsList && modelsList.length ? modelsList : defaults).forEach(function (m) {
@@ -1184,7 +1184,8 @@
             $('setting-model-select').value === 'custom'
               ? $('setting-model-custom').value.trim()
               : $('setting-model-select').value;
-          var nextModel = models.indexOf(currentSelection) !== -1 ? currentSelection : models[0];
+          var isLegacySelection = /^gemini-2\.[05]-flash|banana/i.test(currentSelection);
+          var nextModel = !isLegacySelection && models.indexOf(currentSelection) !== -1 ? currentSelection : models[0];
           populateModelDropdown(models, nextModel);
 
           resultEl.classList.add('ok');
@@ -1213,7 +1214,7 @@
       e.preventDefault();
       var selected = $('setting-model-select').value;
       var chosenModel =
-        selected === 'custom' ? $('setting-model-custom').value.trim() || 'gemini-2.5-flash' : selected;
+        selected === 'custom' ? $('setting-model-custom').value.trim() || 'gemini-3.5-flash-lite' : selected;
 
       state.settings.userName = $('setting-username').value.trim() || '小甜心';
       state.settings.apiKey = $('setting-api-key').value.trim();

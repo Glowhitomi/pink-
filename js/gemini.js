@@ -446,7 +446,10 @@
       return '当前所选模型不可用（' + msg + '）。请打开「Gemini 设置」点击「🔄 自动获取可用模型」重新选择。';
     }
     if (status === 429) {
-      return '请求太频繁或额度暂满，请稍等一会再试（也可以先用旁边的「📋 聊天导入」）。';
+      if (/limit:\s*0|quota/i.test(msg)) {
+        return '当前模型暂无可用免费额度或配额已满，建议点「切换模型」换成带 flash 的模型（或先使用「📋 聊天导入」）。';
+      }
+      return '请求太频繁或额度暂满，请稍等一会再试（也可换一个 flash 模型或先用「📋 聊天导入」）。';
     }
     if (status === 400) {
       return '请求参数有误：' + (msg || '请检查输入或更换模型重试。');
@@ -477,7 +480,7 @@
 
   function callGeminiGenerate(userInput, settings) {
     var apiKey = settings && settings.apiKey ? settings.apiKey.trim() : '';
-    var model = settings && settings.model ? settings.model.trim() : 'gemini-2.5-flash';
+    var model = settings && settings.model ? settings.model.trim() : 'gemini-3.5-flash-lite';
     if (!apiKey) {
       return Promise.reject(new Error('还没有配置 Gemini API Key 哦，请先点击右上角「Gemini 设置」填入。'));
     }
@@ -556,6 +559,18 @@
         throw new Error('无法连接 Gemini API，请检查网络连接或当前网络是否允许访问 generativelanguage.googleapis.com。');
       })
       .then(function (resp) {
+        if (!resp.ok && resp.status === 404) {
+          var err404 = resp.data && resp.data.error ? String(resp.data.error.message || '') : '';
+          var suggested = /use models\/([a-zA-Z0-9._-]+)/i.exec(err404);
+          if (suggested && suggested[1] && suggested[1] !== model) {
+            // Auto-fallback when Google suggests the active successor model.
+            model = suggested[1];
+            return sendGenerateRequest(model, apiKey, strictPayload);
+          }
+        }
+        return resp;
+      })
+      .then(function (resp) {
         if (!resp.ok && resp.status === 400) {
           // Retry without responseSchema in case a custom model rejects strict schema constraints.
           return sendGenerateRequest(model, apiKey, relaxedPayload);
@@ -613,23 +628,35 @@
               throw new Error(translateApiError(res.status, msg));
             }
             var models = Array.isArray(data.models) ? data.models : [];
+            var excludedTerms = [
+              'embedding',
+              'tts',
+              'image',
+              'imagen',
+              'banana',
+              'veo',
+              'aqa',
+              'robotics',
+              'computer-use',
+              'audio',
+              'live'
+            ];
             var filtered = models
               .filter(function (m) {
                 var methods = m.supportedGenerationMethods || [];
                 var name = String(m.name || '').toLowerCase();
-                return (
-                  methods.indexOf('generateContent') !== -1 &&
-                  name.indexOf('gemini') !== -1 &&
-                  name.indexOf('embedding') === -1 &&
-                  name.indexOf('tts') === -1 &&
-                  name.indexOf('image') === -1
-                );
+                if (methods.indexOf('generateContent') === -1 || name.indexOf('gemini') === -1) {
+                  return false;
+                }
+                return !excludedTerms.some(function (term) {
+                  return name.indexOf(term) !== -1;
+                });
               })
               .map(function (m) {
                 return String(m.name).replace(/^models\//, '');
               });
 
-            // Put Flash models at the top for fast workbench usage.
+            // Put Flash text models at the top for fast workbench usage.
             filtered.sort(function (a, b) {
               var aFlash = /flash/i.test(a) ? 0 : 1;
               var bFlash = /flash/i.test(b) ? 0 : 1;
